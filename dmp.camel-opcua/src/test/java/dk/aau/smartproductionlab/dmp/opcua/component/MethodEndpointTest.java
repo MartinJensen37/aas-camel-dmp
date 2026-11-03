@@ -5,14 +5,12 @@ import static org.junit.jupiter.api.Assertions.assertInstanceOf;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertTrue;
 
-import java.util.LinkedHashMap;
 import java.util.Map;
 
 import org.apache.camel.impl.DefaultCamelContext;
 import org.junit.jupiter.api.Test;
 
-import dk.aau.smartproductionlab.dmp.opcua.configuration.OpcuaDataSinkConfiguration;
-import dk.aau.smartproductionlab.dmp.opcua.configuration.OpcuaDataSourceConfiguration;
+import dk.aau.smartproductionlab.dmp.opcua.configuration.OpcUaEndpoint;
 
 /** A Method whose owning Object is named by a browse path, as a server that numbers its nodes anew at each start needs. */
 class MethodEndpointTest {
@@ -21,10 +19,9 @@ class MethodEndpointTest {
 
 	@Test
 	void aMethodOwnedByABrowsePathKeepsBothAndReachesTheServerAtTheConfiguredHost() throws Exception {
-		Map<String, String> options = new LinkedHashMap<>();
-		options.put("method", "RAW(" + METHOD + ")");
-		var sink = new OpcuaDataSinkConfiguration("command", "host.docker.internal", 4841, "", OWNER, null, null, options);
-		String uri = sink.getConnectionURI();
+		var sink = OpcUaEndpoint.sink("host.docker.internal", 4841, "", OWNER, null, null,
+				Map.of("method", "RAW(" + METHOD + ")"));
+		String uri = sink.uri(null);
 		assertTrue(uri.contains("browsePath=RAW(" + OWNER + ")"), uri);
 		assertTrue(uri.contains("overrideHost=true"), uri);
 
@@ -41,8 +38,7 @@ class MethodEndpointTest {
 
 	@Test
 	void anObservedVariableIsReachedAtTheConfiguredHostToo() {
-		var source = new OpcuaDataSourceConfiguration("state", "host.docker.internal", 4841, "", OWNER + "/1:State", null, null,
-				new LinkedHashMap<>());
-		assertTrue(source.getConnectionURI().contains("overrideHost=true"), source.getConnectionURI());
+		var source = OpcUaEndpoint.source("host.docker.internal", 4841, "", OWNER + "/1:State", null, null, Map.of());
+		assertTrue(source.uri(null).contains("overrideHost=true"), source.uri(null));
 	}
 }

@@ -13,6 +13,14 @@ import java.util.Map;
  * {@code dmp-influxdb2}).
  */
 public final class TransformerMeta {
+	/** Exchange property: what a transformation knows besides the values, Lua's global {@code meta}. */
+	public static final String PROPERTY = "dmp.transformer.meta";
+	/**
+	 * Exchange property: a SourceId-keyed map a transformation receives beside its sources. Set for a response
+	 * transformation: the values its request transformation received.
+	 */
+	public static final String REQUEST_SOURCES = "dmp.transformer.requestSources";
+
 	private TransformerMeta() { }
 
 	public static Map<String, Object> of(Map<String, Object> sources, Map<String, Object> sinks,
@@ -55,7 +63,7 @@ public final class TransformerMeta {
 
 	/**
 	 * {@code meta.invocation.error}: the connector's code and category where it has them (also as the cause of a
-	 * failure that reports several sinks), and the message.
+	 * failure that reports several sinks), else {@code defaultCode}; and the message.
 	 */
 	public static Map<String, Object> error(Throwable failure, String defaultCode) {
 		Map<String, Object> error = new LinkedHashMap<>();
@@ -68,7 +76,7 @@ public final class TransformerMeta {
 			error.put("code", connector.getConnectorCode());
 			error.put("category", connector.getCategory().name());
 		} else {
-			error.put("code", failure == null ? defaultCode : failure.getClass().getSimpleName());
+			error.put("code", defaultCode);
 		}
 		error.put("message", failure == null || failure.getMessage() == null ? "" : failure.getMessage());
 		return error;

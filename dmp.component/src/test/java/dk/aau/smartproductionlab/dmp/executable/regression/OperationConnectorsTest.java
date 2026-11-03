@@ -16,7 +16,6 @@ import java.time.Duration;
 import java.util.ArrayList;
 import java.util.Base64;
 import java.util.List;
-import java.util.Map;
 import java.util.concurrent.CompletableFuture;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.Executors;
@@ -25,7 +24,7 @@ import java.util.function.Consumer;
 
 import org.apache.camel.builder.RouteBuilder;
 import dk.aau.smartproductionlab.dmp.core.component.DmpComponent;
-import dk.aau.smartproductionlab.dmp.core.configuration.route.core.RoutesConfiguration;
+import dk.aau.smartproductionlab.dmp.core.plan.RoutePlan;
 import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory;
 import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler;
 import dk.aau.smartproductionlab.dmp.management.model.WireProjection;
@@ -75,7 +74,7 @@ class OperationConnectorsTest {
 		runtime.startComponent();
 		int port = freePort();
 		runtime.listener(port);
-		operationUri = "http://127.0.0.1:" + port + "/operations/contract/Calibrate";
+		operationUri = "http://127.0.0.1:" + port + OperationCalls.path("a/submodels/ControlComponentInstance", "Calibrate");
 	}
 
 	@AfterEach
@@ -124,7 +123,7 @@ class OperationConnectorsTest {
 			status.set(500);
 			reply = call("{\"Setpoint\":8}");
 			assertEquals(502, reply.statusCode(), reply.body());
-			assertEquals("DMP_DEVICE_ERROR", json(reply.body()).getAsJsonObject().get("code").getAsString());
+			assertEquals("DMP_DEVICE_ERROR", OperationCalls.error(reply.body()).get("code"));
 		} finally {
 			device.stop(0);
 		}
@@ -209,7 +208,7 @@ class OperationConnectorsTest {
 				var reply = call("{\"Uuid\":\"ack-1\"}");
 				long answeredAt = System.nanoTime();
 				assertEquals(200, reply.statusCode(), reply.body());
-				assertEquals(json("{}"), json(reply.body()), "no outputs, and the reply is not passed through");
+				assertEquals(json("{}"), json(OperationCalls.outputs(reply.body())), "no outputs, and the reply is not passed through");
 				assertTrue(repliedAt.get() != 0 && answeredAt >= repliedAt.get(),
 						"the caller is answered only once the device's terminal reply arrived");
 			} finally {
@@ -228,7 +227,7 @@ class OperationConnectorsTest {
 			runtime.installBundle("invoke-only", compileInvokeOnlyMqttAction(broker));
 			var reply = call("{\"Uuid\":\"halt-1\"}");
 			assertEquals(200, reply.statusCode(), reply.body());
-			assertEquals(json("{}"), json(reply.body()), "an action without an output answers nothing");
+			assertEquals(json("{}"), json(OperationCalls.outputs(reply.body())), "an action without an output answers nothing");
 			assertEquals(1, commands.size(), "the broker accepted the command before the call returned");
 			assertEquals(json("{\"Uuid\":\"halt-1\"}"), json(commands.get(0).text()));
 			assertEquals(null, commands.get(0).correlationData(), "a one-way publish carries no correlation data");
@@ -242,7 +241,7 @@ class OperationConnectorsTest {
 
 	private HttpRequest request(String body) {
 		return HttpRequest.newBuilder(URI.create(operationUri)).timeout(Duration.ofSeconds(15))
-				.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(body)).build();
+				.header("Content-Type", "application/json").POST(HttpRequest.BodyPublishers.ofString(OperationCalls.of(body))).build();
 	}
 
 	private static Consumer<JsonObject> setpointInput() {
@@ -253,7 +252,7 @@ class OperationConnectorsTest {
 	// ---- models: the opcua-method Operation bound to an affordance of another fixture's AID ----
 
 	/** The Operation bound to {@code property} of {@code fixture}'s {@code interfaceId}, whose form {@code form} edits. */
-	private RoutesConfiguration compile(String fixture, String interfaceId, String property, String base,
+	private RoutePlan compile(String fixture, String interfaceId, String property, String base,
 			Consumer<JsonObject> form, Consumer<JsonObject> operation, String lua) throws Exception {
 		JsonObject aid = json(resource(fixture + "/aid.json")).getAsJsonObject();
 		JsonObject iface = child(aid, interfaceId);
@@ -263,7 +262,7 @@ class OperationConnectorsTest {
 	}
 
 	/** The Operation bound to the stoppering Occupy action (MQTT 5 request/reply), renamed Calibrate. */
-	private RoutesConfiguration compileMqttAction(Mqtt5TestBroker broker, boolean outputs) throws Exception {
+	private RoutePlan compileMqttAction(Mqtt5TestBroker broker, boolean outputs) throws Exception {
 		JsonObject occupy = child(child(child(child(json(resource("stoppering/aid.json")).getAsJsonObject(), "interface_mqtt"),
 				"InteractionMetadata"), "actions"), "Occupy").deepCopy();
 		occupy.addProperty("idShort", "Calibrate");
@@ -290,7 +289,7 @@ class OperationConnectorsTest {
 
 	/** {@code responseLua}, when given, answers the Operation (SinkId {@code sinkId}) from the action's output Reply. */
 	/** The stoppering Halt action (no output, no response topic) as Calibrate, bound to an Operation with only an input. */
-	private RoutesConfiguration compileInvokeOnlyMqttAction(Mqtt5TestBroker broker) throws Exception {
+	private RoutePlan compileInvokeOnlyMqttAction(Mqtt5TestBroker broker) throws Exception {
 		JsonObject halt = child(child(child(child(json(resource("stoppering/aid.json")).getAsJsonObject(), "interface_mqtt"),
 				"InteractionMetadata"), "actions"), "Halt").deepCopy();
 		halt.addProperty("idShort", "Calibrate");
@@ -307,7 +306,7 @@ class OperationConnectorsTest {
 				"function aimc_main(sources) return { Calibrate = { Uuid = sources.Calibrate.Uuid } } end", null);
 	}
 
-	private RoutesConfiguration compile(JsonObject aid, String interfaceId, String container, String affordance, String sinkId,
+	private RoutePlan compile(JsonObject aid, String interfaceId, String container, String affordance, String sinkId,
 			Consumer<JsonObject> operation, String lua, String responseLua) throws Exception {
 		JsonObject cci = json(resource("opcua-method/dependencies/0.json")).getAsJsonObject();
 		operation.accept(child(child(child(cci, "Skills"), "Calibrate"), "operation"));
@@ -333,7 +332,7 @@ class OperationConnectorsTest {
 		var compiled = new ConnectorConfigurationFactory().createBundles(plan.value(),
 				new ConnectorConfigurationFactory.RuntimeSettings(URI.create("http://127.0.0.1:1")));
 		assertTrue(compiled.issues().isEmpty(), String.valueOf(compiled.issues()));
-		return compiled.bundles().get(0).configuration();
+		return compiled.bundles().get(0).route();
 	}
 
 	private static JsonObject child(JsonObject parent, String name) {

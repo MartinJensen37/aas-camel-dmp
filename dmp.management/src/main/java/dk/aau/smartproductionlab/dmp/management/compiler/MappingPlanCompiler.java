@@ -67,7 +67,17 @@ public final class MappingPlanCompiler {
 			WireModel.Presence<WireModel.Blob> transformation,
 			WireModel.Presence<List<EndpointPlan>> responseSources,
 			WireModel.Presence<List<EndpointPlan>> responseSinks,
-			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers) {
+			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers,
+			WireModel.Presence<String> invocationTimeout) {
+		public MappingPlan(String identity, int listIndex, List<EndpointPlan> sources,
+				List<EndpointPlan> sinks, WireModel.Presence<String> defaultPollingInterval,
+				WireModel.Presence<WireModel.Blob> transformation,
+				WireModel.Presence<List<EndpointPlan>> responseSources,
+				WireModel.Presence<List<EndpointPlan>> responseSinks,
+				WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers) {
+			this(identity, listIndex, sources, sinks, defaultPollingInterval, transformation, responseSources, responseSinks,
+					responseTransformation, qualifiers, WireModel.Presence.absent());
+		}
 		public MappingPlan {
 			sources=List.copyOf(sources); sinks=List.copyOf(sinks); qualifiers=List.copyOf(qualifiers);
 			if(responseSources.present() && responseSources.value()!=null) responseSources=WireModel.Presence.of(List.copyOf(responseSources.value()));
@@ -79,7 +89,11 @@ public final class MappingPlanCompiler {
 		public Plan(List<MappingPlan> mappings) { this(null, mappings); }
 		public Plan { mappings=List.copyOf(mappings); }
 	}
-	/** A submodel whose change can change the mapping; with a {@code path}, only that element subtree of it. */
+	/**
+	 * A submodel whose change can change the mapping; with a {@code path}, only that element subtree of it. Of a
+	 * {@code submodel} dependency only the structure counts; of a {@code series} (a TimeSeries container) the
+	 * values, too.
+	 */
 	public record Dependency(String kind, String id, String path) {
 		public Dependency(String kind, String id) { this(kind, id, null); }
 	}
@@ -161,7 +175,8 @@ public final class MappingPlanCompiler {
 				if(endpoint.target() instanceof DirectTarget target) metadataDependencies(target.resolved().element(),dependencies);
 				// The Record and InfluxDb2Target lie beside the referenced segment: the series container is read, too.
 				if(endpoint.target() instanceof SeriesTarget series) {
-					dependencies.add(new Dependency("submodel",series.segment().submodel().getId(),series.seriesPath()));
+					// Its values count, too: the segments' StartTime, EndTime and State are the period.
+					dependencies.add(new Dependency("series",series.segment().submodel().getId(),series.seriesPath()));
 					// Elements the Record references are part of its row shape.
 					for(Reference referenced:series.projection().references()) {
 						List<Key> keys=Aas.keys(referenced);
@@ -170,7 +185,8 @@ public final class MappingPlanCompiler {
 				}
 			}
 			MappingPlan plan=failures.isEmpty()?new MappingPlan(identity,mapping.listIndex(),sources,sinks,mapping.defaultPollingInterval(),
-					mapping.transformation(),responseSourcesResult.value(),responseSinksResult.value(),mapping.responseTransformation(),Aas.nonNull(mapping.element().getQualifiers())):null;
+					mapping.transformation(),responseSourcesResult.value(),responseSinksResult.value(),mapping.responseTransformation(),Aas.nonNull(mapping.element().getQualifiers()),
+					mapping.invocationTimeout()):null;
 			outcomes.add(new DesiredMapping(identity,mapping.listIndex(),plan,failures,dependencies,mapping,null,failurePaths));
 		}
 		for (WireModel.MappingFailure failure : aimc.mappingFailures()) {

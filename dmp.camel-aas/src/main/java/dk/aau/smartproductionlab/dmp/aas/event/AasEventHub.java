@@ -15,18 +15,19 @@ import com.google.gson.JsonObject;
 import com.google.gson.JsonParser;
 
 /**
- * Hands repository element events from the control-plane consumer to event-sourced AAS Property routes in the
+ * Hands repository element events from the control-plane consumer to event-sourced AAS element routes in the
  * same Camel context, so value changes reach routes without polling or a second broker subscription.
  *
  * <p>Events use the BaSyx Kafka shape ({@code type}, {@code id}, {@code smElementPath}, {@code smElement},
- * {@code submodel}); the MQTT consumer converts its topic and payload into that shape first.
+ * {@code submodel}); the MQTT consumer converts its topic and payload into that shape first. An event is parsed
+ * once and the same tree is handed to every listener it concerns, which only read it.
  */
 public final class AasEventHub {
 	/** One subscribed element. */
 	interface Listener {
 		String submodelId();
 		String idShortPath();
-		void deliver(String event, Map<String, Object> headers);
+		void deliver(JsonObject event, Map<String, Object> headers);
 	}
 
 	private final Map<String, Set<Listener>> listeners = new ConcurrentHashMap<>();
@@ -62,28 +63,54 @@ public final class AasEventHub {
 
 	/**
 	 * Delivers an event to every listener it can concern: the element itself, an ancestor of it (an ancestor
-	 * update carries the subtree), or a whole-submodel update.
+	 * update carries the subtree), an element inside it (a member of a watched collection or list, created, updated
+	 * or deleted), a whole-submodel update, or a bulk patch of the top-level element holding it.
 	 */
 	public void publish(String event, Map<String, Object> headers) {
-		JsonObject object;
 		try {
 			JsonElement parsed = JsonParser.parseString(event);
-			if (!parsed.isJsonObject()) return;
-			object = parsed.getAsJsonObject();
-		} catch (RuntimeException malformed) { return; }
+			if (parsed.isJsonObject()) publish(parsed.getAsJsonObject(), headers);
+		} catch (RuntimeException malformed) { /* not an event */ }
+	}
+
+	/** Delivers a parsed event; the listeners share {@code object} and must not modify it. */
+	public void publish(JsonObject object, Map<String, Object> headers) {
+		if (object == null) return;
 		String id = text(object, "id");
 		Set<Listener> candidates = id == null ? null : listeners.get(id);
 		if (candidates == null) return;
 		String type = text(object, "type");
 		String path = text(object, "smElementPath");
+		if (path != null) path = path.replace('/', '.');
 		for (Listener listener : candidates) {
 			boolean concerned = switch (type == null ? "" : type) {
-				case "SME_CREATED", "SME_UPDATED" -> path != null && within(listener.idShortPath(), path);
+				case "SME_CREATED", "SME_UPDATED" -> path != null
+						&& (within(listener.idShortPath(), path) || within(path, listener.idShortPath()));
+				// A member's removal changes a watched collection or list; the element's own removal leaves nothing
+				// to read (its mapping is recompiled).
+				case "SME_DELETED" -> path != null && !path.equals(listener.idShortPath()) && within(path, listener.idShortPath());
 				case "SM_CREATED", "SM_UPDATED" -> true;
+				case "SME_PATCHED" -> patched(object, listener.idShortPath()) != null;
 				default -> false;
 			};
-			if (concerned) listener.deliver(event, headers);
+			if (concerned) listener.deliver(object, headers);
 		}
+	}
+
+	/**
+	 * The top-level element of {@code idShortPath} as a bulk patch ({@code SME_PATCHED}) carries it in its
+	 * {@code smElements}, or null when the patch leaves it alone.
+	 */
+	static JsonObject patched(JsonObject event, String idShortPath) {
+		JsonElement elements = event.get("smElements");
+		if (elements == null || !elements.isJsonArray()) return null;
+		int end = idShortPath.length();
+		for (char separator : new char[] { '.', '[' })
+			if (idShortPath.indexOf(separator) >= 0) end = Math.min(end, idShortPath.indexOf(separator));
+		String topLevel = idShortPath.substring(0, end);
+		for (JsonElement element : elements.getAsJsonArray())
+			if (element.isJsonObject() && topLevel.equals(text(element.getAsJsonObject(), "idShort"))) return element.getAsJsonObject();
+		return null;
 	}
 
 	private static boolean within(String path, String ancestor) {

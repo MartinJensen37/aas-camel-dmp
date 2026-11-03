@@ -35,19 +35,27 @@ import dk.aau.smartproductionlab.dmp.management.model.WireModel;
  */
 public final class EffectiveFingerprint {
 	/** An AAS element target, reduced to its submodel identity and the element's shape. */
-	private record DirectValue(String submodelId, String submodelIdShort, Reference submodelSemanticId, SubmodelElement element) { }
+	/** An AAS element target: its submodel's identity, the element's structure, and the Operation it belongs to. */
+	private record DirectValue(String submodelId, String submodelIdShort, Reference submodelSemanticId, SubmodelElement element,
+			SubmodelElement operation) {
+		DirectValue(String submodelId, String submodelIdShort, Reference submodelSemanticId, SubmodelElement element) {
+			this(submodelId, submodelIdShort, submodelSemanticId, element, null);
+		}
+	}
 	private record SeriesValue(DirectValue container, TimeSeriesProjection.Series projection) { }
 	private record EndpointValue(String id, Reference reference, WireModel.Presence<String> pollingInterval,
 			WireModel.Presence<String> evaluation, Object target) { }
 	private record PlanValue(String identity, int listIndex, List<EndpointValue> sources, List<EndpointValue> sinks,
 			WireModel.Presence<String> defaultPollingInterval, WireModel.Presence<WireModel.Blob> transformation,
 			WireModel.Presence<List<EndpointValue>> responseSources, WireModel.Presence<List<EndpointValue>> responseSinks,
-			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers) { }
+			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers,
+			WireModel.Presence<String> invocationTimeout) { }
 	/** The mapping's list position names no route; reordering the AIMC list keeps its routes. */
 	private record PositionFreePlan(String identity, List<EndpointValue> sources, List<EndpointValue> sinks,
 			WireModel.Presence<String> defaultPollingInterval, WireModel.Presence<WireModel.Blob> transformation,
 			WireModel.Presence<List<EndpointValue>> responseSources, WireModel.Presence<List<EndpointValue>> responseSinks,
-			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers) { }
+			WireModel.Presence<WireModel.Blob> responseTransformation, List<Qualifier> qualifiers,
+			WireModel.Presence<String> invocationTimeout) { }
 	private record DesiredValue(String identity, int listIndex, SubmodelElement input, Optional<String> authoredId,
 			WireModel.MappingFailure projectionFailure, PlanValue plan, List<MappingPlanCompiler.Dependency> dependencies,
 			List<String> failures, List<String> issues, String repository, String validation) { }
@@ -79,7 +87,7 @@ public final class EffectiveFingerprint {
 		PlanValue value = plan(plan);
 		return new EffectiveFingerprint(List.of(new PositionFreePlan(value.identity(), value.sources(), value.sinks(),
 				value.defaultPollingInterval(), value.transformation(), value.responseSources(), value.responseSinks(),
-				value.responseTransformation(), value.qualifiers()),
+				value.responseTransformation(), value.qualifiers(), value.invocationTimeout()),
 				String.valueOf(repository(runtime)), validation()));
 	}
 
@@ -117,7 +125,7 @@ public final class EffectiveFingerprint {
 		if (plan == null) return null;
 		return new PlanValue(plan.identity(), plan.listIndex(), endpoints(plan.sources()), endpoints(plan.sinks()),
 				plan.defaultPollingInterval(), plan.transformation(), endpoints(plan.responseSources()),
-				endpoints(plan.responseSinks()), plan.responseTransformation(), plan.qualifiers());
+				endpoints(plan.responseSinks()), plan.responseTransformation(), plan.qualifiers(), plan.invocationTimeout());
 	}
 
 	private static WireModel.Presence<List<EndpointValue>> endpoints(WireModel.Presence<List<MappingPlanCompiler.EndpointPlan>> endpoints) {
@@ -134,9 +142,12 @@ public final class EffectiveFingerprint {
 	private static Object target(MappingPlanCompiler.Target target) {
 		if (target instanceof MappingPlanCompiler.DirectTarget direct) {
 			var resolved = direct.resolved();
-			SubmodelElement element = resolved.element() instanceof Property property ? Aas.withoutValue(property) : resolved.element();
+			// Values are not configuration (SPEC §5.3): only the structure counts, at every depth. A Source on an
+			// Operation's variable counts the whole Operation, whose delegation URL and variables shape the bridge.
 			return new DirectValue(resolved.submodel().getId(), resolved.submodel().getIdShort(),
-					resolved.submodel().getSemanticId(), element);
+					resolved.submodel().getSemanticId(), Aas.withoutValues(resolved.element()),
+					resolved.operation() == null || resolved.operation() == resolved.element() ? null
+							: Aas.withoutValues(resolved.operation()));
 		}
 		if (target instanceof MappingPlanCompiler.SeriesTarget series) {
 			var segment = series.segment();

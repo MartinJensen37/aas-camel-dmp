@@ -16,7 +16,7 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import dk.aau.smartproductionlab.dmp.core.component.DmpComponent;
-import dk.aau.smartproductionlab.dmp.core.configuration.route.core.RoutesConfiguration;
+import dk.aau.smartproductionlab.dmp.core.plan.RoutePlan;
 import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory;
 import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler;
 import dk.aau.smartproductionlab.dmp.management.model.WireProjection;
@@ -201,6 +201,22 @@ class OpcUaStructuresTest {
 	}
 
 	@Test
+	void aMethodCallWaitsItsOwnTimeoutNotTheClientsRequestTimeout() throws Exception {
+		camel.addRoutes(new RouteBuilder() {
+			@Override public void configure() {
+				// The session's requestTimeout (1 s) is shorter than the Method (2.5 s) and the call's timeout (5 s).
+				from("direct:call").to(url + "?node=RAW(ns=1;s=Machine)&method=RAW(ns=1;s=Slow)&requestTimeout=1000");
+			}
+		});
+		camel.start();
+		CallMethodResult result = camel.createProducerTemplate().requestBodyAndHeader("direct:call", new Variant[0],
+				dk.aau.smartproductionlab.dmp.opcua.component.DmpMiloMethodProducer.CALL_TIMEOUT_HEADER, 5_000L,
+				CallMethodResult.class);
+		assertTrue(result.getStatusCode().isGood(), result.getStatusCode().toString());
+		assertEquals("done", result.getOutputArguments()[0].getValue());
+	}
+
+	@Test
 	void luaReadsTheFieldsOfAnObservedStructure() throws Exception {
 		List<String> writes = new java.util.concurrent.CopyOnWriteArrayList<>();
 		HttpServer aas = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
@@ -247,11 +263,11 @@ class OpcUaStructuresTest {
 		}
 	}
 
-	private RoutesConfiguration compile(FakeAasRepository repository, int aasPort, String lua) throws Exception {
+	private RoutePlan compile(FakeAasRepository repository, int aasPort, String lua) throws Exception {
 		return compile(repository, aasPort, lua, null);
 	}
 
-	private RoutesConfiguration compile(FakeAasRepository repository, int aasPort, String lua, String field) throws Exception {
+	private RoutePlan compile(FakeAasRepository repository, int aasPort, String lua, String field) throws Exception {
 		return compile(repository, aasPort, lua, field, "ns=1;s=CurrentRecipe", true);
 	}
 
@@ -306,7 +322,7 @@ class OpcUaStructuresTest {
 	}
 
 	/** The opcua-read fixture (Pressure → KPI/Out) with Pressure observing the Recipe variable. */
-	private RoutesConfiguration compile(FakeAasRepository repository, int aasPort, String lua, String field,
+	private RoutePlan compile(FakeAasRepository repository, int aasPort, String lua, String field,
 			String node, boolean observed) throws Exception {
 		JsonObject aid = JsonParser.parseString(resource("opcua-read/aid.json")).getAsJsonObject();
 		JsonObject opcua = child(aid, "interface_opcua");
@@ -349,7 +365,7 @@ class OpcUaStructuresTest {
 		var compiled = new ConnectorConfigurationFactory().createBundles(plan.value(),
 				new ConnectorConfigurationFactory.RuntimeSettings(URI.create("http://127.0.0.1:" + aasPort)));
 		assertTrue(compiled.issues().isEmpty(), String.valueOf(compiled.issues()));
-		return compiled.bundles().get(0).configuration();
+		return compiled.bundles().get(0).route();
 	}
 
 	private static JsonObject child(JsonObject parent, String name) {
@@ -445,6 +461,22 @@ class OpcUaStructuresTest {
 				}
 			});
 			machine.addComponent(scale);
+
+			UaMethodNode slow = UaMethodNode.builder(getNodeContext()).setNodeId(new NodeId(1, "Slow"))
+					.setBrowseName(new QualifiedName(1, "Slow")).setDisplayName(LocalizedText.english("Slow"))
+					.setExecutable(true).setUserExecutable(true).buildAndAdd();
+			Argument[] none = {};
+			Argument[] done = { new Argument("Done", NodeIds.String, -1, null, LocalizedText.english("done")) };
+			slow.setOutputArguments(done);
+			slow.setInvocationHandler(new AbstractMethodInvocationHandler(slow) {
+				@Override public Argument[] getInputArguments() { return none; }
+				@Override public Argument[] getOutputArguments() { return done; }
+				@Override protected Variant[] invoke(InvocationContext context, Variant[] input) throws UaException {
+					try { Thread.sleep(2_500); } catch (InterruptedException interrupted) { Thread.currentThread().interrupt(); }
+					return new Variant[] { new Variant("done") };
+				}
+			});
+			machine.addComponent(slow);
 		}
 
 		/** After startup: the server learns its own types, so it can encode and decode Recipes. */

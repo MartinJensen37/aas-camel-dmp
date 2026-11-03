@@ -16,7 +16,6 @@ import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
-import java.util.function.Supplier;
 import java.util.function.Consumer;
 
 import org.slf4j.Logger;
@@ -24,19 +23,13 @@ import org.slf4j.LoggerFactory;
 
 import dk.aau.smartproductionlab.dmp.core.component.DmpComponent;
 import dk.aau.smartproductionlab.dmp.core.component.DmpComponent.ManagedBundle;
-import dk.aau.smartproductionlab.dmp.core.configuration.route.core.RoutesConfiguration;
-import dk.aau.smartproductionlab.dmp.core.configuration.route.core.RouteConfiguration;
+import dk.aau.smartproductionlab.dmp.aas.operation.OperationRoute;
+import dk.aau.smartproductionlab.dmp.core.plan.Endpoint;
 import dk.aau.smartproductionlab.dmp.influxdb2.InfluxValues;
-import dk.aau.smartproductionlab.dmp.influxdb2.RecordColumn;
-import dk.aau.smartproductionlab.dmp.influxdb2.configuration.InfluxDb2DataSinkConfiguration;
-import dk.aau.smartproductionlab.dmp.influxdb2.configuration.InfluxDb2DataSourceConfiguration;
-import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory;
+import dk.aau.smartproductionlab.dmp.influxdb2.configuration.InfluxDb2Endpoint;
 import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory.DesiredBundle;
-import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory.RuntimeSettings;
 import dk.aau.smartproductionlab.dmp.management.compiler.EffectiveFingerprint;
 import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler;
-import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler.MappingPlan;
-import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler.Plan;
 import dk.aau.smartproductionlab.dmp.management.repository.RepositoryDiscovery.MappingCandidate;
 import dk.aau.smartproductionlab.dmp.management.repository.RepositoryDiscovery.MappingKey;
 import dk.aau.smartproductionlab.dmp.management.repository.RepositoryDiscovery.Scan;
@@ -50,7 +43,6 @@ public final class MappingReconciliationService implements AutoCloseable {
 	public enum State { INSTALLED, BLOCKED, STALE, FAILED, REMOVED }
 	/** Supplies complete authoritative desired state; repository scans also revalidate installed membership. */
 	@FunctionalInterface public interface ScanProvider { Scan scan(); }
-	@FunctionalInterface public interface DefinitionFactory { Supplier<RoutesConfiguration> freshDefinition(MappingCandidate candidate); }
 	/**
 	 * One mapping's reconciliation state. {@code generation} is the installed bundle's fence, drawn from a sequence
 	 * shared by all bundles; {@code revision} counts this mapping's installations since the DMP started (1 for the
@@ -86,7 +78,6 @@ public final class MappingReconciliationService implements AutoCloseable {
 	private final java.util.function.Function<Set<String>, Scan> trackedScanProvider;
 	private final java.util.function.Predicate<AasControlEvent> relevance;
 	private RepositoryDiscovery discovery;
-	private final DefinitionFactory definitions;
 	private final int maxMappings;
 	private final int maxQueuedInvalidations;
 	private final long retryMillis;
@@ -94,7 +85,8 @@ public final class MappingReconciliationService implements AutoCloseable {
 	private final Map<MappingKey, MutableStatus> statuses = new LinkedHashMap<>();
 	/** Installations per mapping since start; dropped with the mapping's status. Not a fence. */
 	private final Map<MappingKey, Long> revisions = new LinkedHashMap<>();
-	private volatile Map<String, Set<String>> activeBundleDependencies = Map.of();
+	/** Per dependency, the bundles it concerns (installed or being installed); fenced on its invalidation. */
+	private final Map<String, Set<String>> activeBundleDependencies = new java.util.concurrent.ConcurrentHashMap<>();
 	private final Map<String, Long> dependencyEpochs = new LinkedHashMap<>();
 	private long fullRescanEpoch;
 	private final AtomicLong invalidationEpoch = new AtomicLong();
@@ -112,29 +104,33 @@ public final class MappingReconciliationService implements AutoCloseable {
 	private volatile long retryNotBeforeNanos;
 	private volatile int overflowMappings;
 	private volatile boolean scanned;
+	/** Events accepted while a pass reads the repository, decided again once its index is in place. */
+	private final List<AasControlEvent> heldEvents = new ArrayList<>();
+	private boolean discovering;
+	private boolean heldOverflow;
+	private static final int MAX_HELD_EVENTS = 10_000;
 
-	public MappingReconciliationService(DmpComponent component, RepositoryDiscovery discovery, RuntimeSettings runtime,
+	public MappingReconciliationService(DmpComponent component, RepositoryDiscovery discovery,
 			int maxMappings, int maxQueuedInvalidations, long retryMillis) {
-		this(component, discovery::scan, defaultDefinitions(runtime), maxMappings, maxQueuedInvalidations, retryMillis,
+		this(component, discovery::scan, maxMappings, maxQueuedInvalidations, retryMillis,
 				changed -> changed == null ? discovery.scan() : discovery.refresh(changed), discovery::relevant);
 		this.discovery = discovery;
 	}
 
 	/** Every scan is a full scan and every event is relevant; for tests and simple providers. */
 	public MappingReconciliationService(DmpComponent component, ScanProvider scanProvider,
-			DefinitionFactory definitions, int maxMappings, int maxQueuedInvalidations, long retryMillis) {
-		this(component, scanProvider, definitions, maxMappings, maxQueuedInvalidations, retryMillis, null, event -> true);
+			int maxMappings, int maxQueuedInvalidations, long retryMillis) {
+		this(component, scanProvider, maxMappings, maxQueuedInvalidations, retryMillis, null, event -> true);
 	}
 
 	private MappingReconciliationService(DmpComponent component, ScanProvider scanProvider,
-			DefinitionFactory definitions, int maxMappings, int maxQueuedInvalidations, long retryMillis,
+			int maxMappings, int maxQueuedInvalidations, long retryMillis,
 			java.util.function.Function<Set<String>, Scan> trackedScanProvider,
 			java.util.function.Predicate<AasControlEvent> relevance) {
 		this.component = Objects.requireNonNull(component);
 		this.scanProvider = Objects.requireNonNull(scanProvider);
 		this.trackedScanProvider = trackedScanProvider;
 		this.relevance = Objects.requireNonNull(relevance);
-		this.definitions = Objects.requireNonNull(definitions);
 		if (maxMappings < 1 || maxMappings > 8192) throw new IllegalArgumentException("maxMappings must be 1..8192");
 		if (maxQueuedInvalidations < 1 || maxQueuedInvalidations > 65_536)
 			throw new IllegalArgumentException("maxQueuedInvalidations must be 1..65536");
@@ -143,20 +139,6 @@ public final class MappingReconciliationService implements AutoCloseable {
 		this.maxMappings = maxMappings;
 		this.maxQueuedInvalidations = maxQueuedInvalidations;
 		this.retryMillis = retryMillis;
-	}
-
-	private static DefinitionFactory defaultDefinitions(RuntimeSettings runtime) {
-		ConnectorConfigurationFactory factory = new ConnectorConfigurationFactory();
-		return candidate -> {
-			MappingPlan mapping = candidate.desired().desired().plan();
-			Plan plan = new Plan(candidate.key().aimcId(), mapping == null ? List.of() : List.of(mapping));
-			return () -> {
-				var result = factory.createBundles(plan, runtime);
-				if (!result.issues().isEmpty() || result.bundles().size() != 1)
-					throw new IllegalStateException("validated mapping definition could not be reconstructed");
-				return result.bundles().get(0).configuration();
-			};
-		};
 	}
 
 	/** Starts processing invalidations; a scan runs now only when one is pending or the last pass must be retried. */
@@ -182,11 +164,43 @@ public final class MappingReconciliationService implements AutoCloseable {
 		reportListener = listener == null ? ignored -> { } : listener;
 	}
 
-	/** Invalidates what a relevant repository event concerns; irrelevant events are dropped. */
+	/**
+	 * Invalidates what a relevant repository event concerns; irrelevant events are dropped. Relevance is judged
+	 * against the desired state the last pass found. While a pass reads the repository, that state is about to
+	 * change (at startup it is empty), so the event is also held and judged again against what the pass found.
+	 */
 	public void acceptEvent(AasControlEvent event) {
 		if (closed) throw new IllegalStateException("reconciliation service is closed");
-		if (!relevance.test(event)) { ignoredEvents.incrementAndGet(); return; }
+		if (event.ignored()) { ignoredEvents.incrementAndGet(); return; }
+		boolean held = hold(event);
+		if (!relevance.test(event)) { if (!held) ignoredEvents.incrementAndGet(); return; }
 		invalidate(event.fullRescan() ? null : event.resourceId());
+	}
+
+	private boolean hold(AasControlEvent event) {
+		synchronized (heldEvents) {
+			if (!discovering) return false;
+			if (heldEvents.size() < MAX_HELD_EVENTS) heldEvents.add(event);
+			else heldOverflow = true;
+			return true;
+		}
+	}
+
+	/** Around a pass's repository reads: hold the events that arrive meanwhile, then judge them against its result. */
+	private void discovering(boolean started) {
+		List<AasControlEvent> held;
+		boolean overflow;
+		synchronized (heldEvents) {
+			discovering = started;
+			if (started) return;
+			held = List.copyOf(heldEvents);
+			overflow = heldOverflow;
+			heldEvents.clear();
+			heldOverflow = false;
+		}
+		if (overflow) { invalidate(null); return; }
+		for (AasControlEvent event : held)
+			if (relevance.test(event)) invalidate(event.fullRescan() ? null : event.resourceId());
 	}
 
 	/** Accepts an event invalidation into bounded tracking; overflow schedules a full repair. */
@@ -204,7 +218,7 @@ public final class MappingReconciliationService implements AutoCloseable {
 				dependencyEpochs.clear();
 			} else dependencyEpochs.put(dependencyId, epoch);
 			Set<String> affected = full ? activeBundleDependencies.values().stream().flatMap(Set::stream)
-					.collect(java.util.stream.Collectors.toSet()) : activeBundleDependencies.getOrDefault(dependencyId, Set.of());
+					.collect(java.util.stream.Collectors.toSet()) : Set.copyOf(activeBundleDependencies.getOrDefault(dependencyId, Set.of()));
 			for (String bundleId : affected) component.fenceBundleGeneration(bundleId);
 		}
 		queueScan();
@@ -226,10 +240,12 @@ public final class MappingReconciliationService implements AutoCloseable {
 				changedIds = full ? null : Set.copyOf(dependencyEpochs.keySet());
 			}
 			Scan scan;
+			discovering(true);
 			try {
 				scan = trackedScanProvider == null ? scanProvider.scan() : trackedScanProvider.apply(changedIds);
 			}
 			catch (RuntimeException failure) { return failWholeScan("repository-scan-failed"); }
+			finally { discovering(false); }
 			if (!scan.complete()) return failWholeScan(scan.failureCategory());
 			scanned = true;
 			int changed = 0, unchanged = 0, removed = 0;
@@ -249,7 +265,7 @@ public final class MappingReconciliationService implements AutoCloseable {
 					continue;
 				}
 				if (!scan.mappings().containsKey(key)) {
-					if (retire(entry.getValue())) { active.remove(key); statuses.remove(key); revisions.remove(key); refreshReverseDependencies(); removed++; }
+					if (retire(entry.getValue())) { active.remove(key); statuses.remove(key); revisions.remove(key); removed++; }
 					else {
 						mark(key, State.STALE, null, entry.getValue().fingerprint().exported(),
 								entry.getValue().handle().generation(), "bundle-removal-failed");
@@ -295,7 +311,7 @@ public final class MappingReconciliationService implements AutoCloseable {
 				}
 				if (!candidate.desired().valid()) {
 					if (previous != null && confirmedMissingDependency(candidate.desired())) {
-						if (retire(previous)) { active.remove(candidate.key()); refreshReverseDependencies(); removed++; previous = null; }
+						if (retire(previous)) { active.remove(candidate.key()); removed++; previous = null; }
 						else {
 						mark(candidate.key(), State.FAILED, candidate.desired().fingerprint().exported(),
 								previous.fingerprint().exported(), previous.handle().generation(), "bundle-removal-failed");
@@ -320,14 +336,12 @@ public final class MappingReconciliationService implements AutoCloseable {
 						continue;
 					}
 					active.remove(candidate.key());
-					refreshReverseDependencies();
 					previous = null;
 				}
 				if (previous != null && previous.handle().active()
 						&& previous.fingerprint().sameEffectiveConfiguration(desiredFingerprint)) {
 					active.put(candidate.key(), new Active(candidate.key(), previous.bundleId(), previous.handle(),
 							desiredFingerprint, dependencyIds(candidate)));
-					refreshReverseDependencies();
 					mark(candidate.key(), State.INSTALLED, desiredFingerprint.exported(), desiredFingerprint.exported(),
 							previous.handle().generation(), "");
 					unchanged++;
@@ -335,15 +349,15 @@ public final class MappingReconciliationService implements AutoCloseable {
 				}
 				try {
 					String bundleId = candidate.desired().bundle().bundleId();
-					Supplier<RoutesConfiguration> definition = definitions.freshDefinition(candidate);
 					if (superseded(epoch, candidate.key(), dependencies)) { superseded = true; continue; }
 					publishPendingDependencies(bundleId, dependencyIds(candidate));
 					long generation = component.nextBundleGeneration(bundleId);
-					DmpComponent.StagedBundle staged = component.stageBundle(bundleId, generation, definition);
+					// The compiled plan itself is staged: it was compiled once, when the scan found it.
+					DmpComponent.StagedBundle staged = component.stageBundle(bundleId, generation,
+							candidate.desired().bundle().route());
 					if (superseded(epoch, candidate.key(), dependencies)) {
 						staged.close();
 						if (previous == null) component.abandonUninstalledBundle(bundleId);
-						refreshReverseDependencies();
 						superseded = true;
 						continue;
 					}
@@ -351,7 +365,6 @@ public final class MappingReconciliationService implements AutoCloseable {
 							? component.installBundle(staged) : component.replaceBundle(previous.handle(), staged);
 					active.put(candidate.key(), new Active(candidate.key(), bundleId, installed, desiredFingerprint,
 							dependencyIds(candidate)));
-					refreshReverseDependencies();
 					revisions.merge(candidate.key(), 1L, Long::sum);
 					mark(candidate.key(), State.INSTALLED, desiredFingerprint.exported(), desiredFingerprint.exported(), generation, "");
 					changed++;
@@ -367,7 +380,6 @@ public final class MappingReconciliationService implements AutoCloseable {
 						active.remove(candidate.key());
 						component.abandonUninstalledBundle(candidate.desired().bundle().bundleId());
 					}
-					refreshReverseDependencies();
 					mark(candidate.key(), State.FAILED, desiredFingerprint.exported(),
 							surviving == null || previous == null ? null : previous.fingerprint().exported(),
 							surviving == null ? 0 : surviving.generation(), "bundle-installation-failed",
@@ -376,6 +388,7 @@ public final class MappingReconciliationService implements AutoCloseable {
 					categories.add("bundle-installation-failed");
 				}
 			}
+			refreshReverseDependencies();
 			appliedEpoch = epoch;
 			synchronized (dependencyEpochs) {
 				superseded |= epoch != invalidationEpoch.get();
@@ -437,23 +450,22 @@ public final class MappingReconciliationService implements AutoCloseable {
 		return Set.copyOf(ids);
 	}
 
+	/**
+	 * Rebuilds the reverse dependencies from the active bundles, dropping what a pass staged but did not install.
+	 * Once per pass; within it, {@link #publishPendingDependencies} adds to them bundle by bundle.
+	 */
 	private void refreshReverseDependencies() {
 		Map<String, Set<String>> reverse = new LinkedHashMap<>();
 		for (Active installed : active.values()) for (String dependency : installed.dependencies())
-			reverse.computeIfAbsent(dependency, ignored -> new LinkedHashSet<>()).add(installed.bundleId());
-		Map<String, Set<String>> immutable = new LinkedHashMap<>();
-		reverse.forEach((id, bundleIds) -> immutable.put(id, Set.copyOf(bundleIds)));
-		activeBundleDependencies = Map.copyOf(immutable);
+			reverse.computeIfAbsent(dependency, ignored -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(installed.bundleId());
+		activeBundleDependencies.keySet().retainAll(reverse.keySet());
+		activeBundleDependencies.putAll(reverse);
 	}
 
+	/** Before a bundle installs: it concerns its dependencies from now on, so their invalidation fences it. */
 	private void publishPendingDependencies(String bundleId, Set<String> dependencies) {
-		Map<String, Set<String>> next = new LinkedHashMap<>();
-		activeBundleDependencies.forEach((id, bundleIds) -> next.put(id, new LinkedHashSet<>(bundleIds)));
 		for (String dependency : dependencies)
-			next.computeIfAbsent(dependency, ignored -> new LinkedHashSet<>()).add(bundleId);
-		Map<String, Set<String>> immutable = new LinkedHashMap<>();
-		next.forEach((id, bundleIds) -> immutable.put(id, Set.copyOf(bundleIds)));
-		activeBundleDependencies = Map.copyOf(immutable);
+			activeBundleDependencies.computeIfAbsent(dependency, ignored -> java.util.concurrent.ConcurrentHashMap.newKeySet()).add(bundleId);
 	}
 
 	private static boolean confirmedMissingDependency(DesiredBundle desired) {
@@ -465,13 +477,9 @@ public final class MappingReconciliationService implements AutoCloseable {
 		Map<String, List<MappingKey>> reservations = new LinkedHashMap<>();
 		for (MappingCandidate candidate : candidates) {
 			if (!candidate.desired().valid() || candidate.desired().bundle() == null) continue;
-			for (RouteConfiguration route : candidate.desired().bundle().configuration().getRoutes()) {
-				if (!"bridge".equals(route.getRouteTrigger()) || route.getTriggerData() == null) continue;
-				Object path = route.getTriggerData().get("restPath");
-				if (path instanceof String restPath && !restPath.isBlank()) {
-					String reservation = "POST " + restPath;
-					reservations.computeIfAbsent(reservation, ignored -> new ArrayList<>()).add(candidate.key());
-				}
+			if (candidate.desired().bundle().route() instanceof OperationRoute operation) {
+				String reservation = "POST " + operation.identity().restPath();
+				reservations.computeIfAbsent(reservation, ignored -> new ArrayList<>()).add(candidate.key());
 			}
 		}
 		Map<MappingKey, List<Diagnostic>> conflicts = new LinkedHashMap<>();
@@ -500,19 +508,10 @@ public final class MappingReconciliationService implements AutoCloseable {
 		Map<String, Map<String, Set<MappingKey>>> types = new LinkedHashMap<>();
 		for (MappingCandidate candidate : candidates) {
 			if (!candidate.desired().valid() || candidate.desired().bundle() == null) continue;
-			var configuration = candidate.desired().bundle().configuration();
-			List<Object> endpoints = new ArrayList<>(configuration.getDatasinks().values());
-			endpoints.addAll(configuration.getDatasources().values());
-			for (Object endpoint : endpoints) {
-				String bucket, measurement;
-				List<RecordColumn> columns;
-				if (endpoint instanceof InfluxDb2DataSinkConfiguration sink) {
-					bucket = sink.getBucket(); measurement = sink.getMeasurement(); columns = sink.getColumns();
-				} else if (endpoint instanceof InfluxDb2DataSourceConfiguration source) {
-					bucket = source.getBucket(); measurement = source.getMeasurement(); columns = source.getColumns();
-				} else continue;
-				for (var column : columns)
-					types.computeIfAbsent(bucket + "/" + measurement + "/" + column.path(), ignored -> new LinkedHashMap<>())
+			for (Endpoint endpoint : candidate.desired().bundle().route().endpoints()) {
+				if (!(endpoint instanceof InfluxDb2Endpoint series)) continue;
+				for (var column : series.columns())
+					types.computeIfAbsent(series.bucket() + "/" + series.measurement() + "/" + column.path(), ignored -> new LinkedHashMap<>())
 							.computeIfAbsent(InfluxValues.kind(column.valueType()).name()
 									+ " (" + column.valueType() + ")", ignored -> new LinkedHashSet<>())
 							.add(candidate.key());
@@ -629,7 +628,8 @@ public final class MappingReconciliationService implements AutoCloseable {
 		return categories.stream().anyMatch(category -> category.equals("aimc-fetch-failed")
 				|| category.equals("aimc-membership-unconfirmed") || category.startsWith("bundle-")
 				|| category.equals("aimc-scan-timeout") || category.equals("aimc-scan-interrupted")
-				|| category.contains("transient_failure") || category.startsWith("repository-"));
+				|| category.contains("transient_failure") || category.contains("unauthorized")
+				|| category.startsWith("repository-"));
 	}
 
 	private void scheduleRetry(long delayMillis) {

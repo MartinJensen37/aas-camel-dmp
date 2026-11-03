@@ -8,6 +8,7 @@ import java.util.Map;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.atomic.AtomicBoolean;
 
+import dk.aau.smartproductionlab.dmp.influxdb2.component.DmpInfluxDb2Component;
 import dk.aau.smartproductionlab.dmp.management.repository.MappingReconciliationService;
 
 /** Process-wide, credential-free readiness and reconciliation summary. */
@@ -22,6 +23,7 @@ public final class ManagedRuntimeStatus {
 	private static final AtomicReference<MappingReconciliationService.Report> LAST_REPORT = new AtomicReference<>();
 	private static final AtomicReference<MappingReconciliationService> SERVICE = new AtomicReference<>();
 	private static final AtomicReference<dk.aau.smartproductionlab.dmp.core.component.DmpComponent> COMPONENT = new AtomicReference<>();
+	private static final AtomicReference<DmpInfluxDb2Component> INFLUX = new AtomicReference<>();
 	private static final AtomicBoolean CONTROL_ROUTE_STARTED = new AtomicBoolean();
 	private static final AtomicReference<ManagedControlReadiness> CONTROL_READINESS = new AtomicReference<>();
 	private ManagedRuntimeStatus() { }
@@ -31,11 +33,15 @@ public final class ManagedRuntimeStatus {
 	public static void beginManaged() {
 		SERVICE.set(null);
 		COMPONENT.set(null);
+		INFLUX.set(null);
 		LAST_REPORT.set(null);
 		CONTROL_ROUTE_STARTED.set(false);
 		CONTROL_READINESS.set(null);
 		CURRENT.set(new Snapshot(State.STARTING, false, false, 0, 0, 0, 0, "initial-reconciliation", Instant.now().toString()));
 	}
+
+	/** The InfluxDB component of the runtime, for its asynchronous write counters; read without any lock. */
+	static void trackInflux(DmpInfluxDb2Component influx) { INFLUX.set(influx); }
 
 	static void trackReconciliation(MappingReconciliationService service, dk.aau.smartproductionlab.dmp.core.component.DmpComponent component) {
 		SERVICE.set(service); COMPONENT.set(component);
@@ -75,24 +81,29 @@ public final class ManagedRuntimeStatus {
 		// The package-private non-Kafka route factory is only a test fixture.
 		var control = observer == null ? new ManagedControlReadiness.Snapshot(CONTROL_ROUTE_STARTED.get(), "control-assignment-pending")
 				: observer.snapshot();
-		boolean ready = CONTROL_ROUTE_STARTED.get() && control.ready() && report.complete() && !report.superseded() && !transientFailure;
-		State state = ready ? State.READY : CONTROL_ROUTE_STARTED.get() ? State.DEGRADED : State.STARTING;
+		// Ready (SPEC §4.4): the initial scan completed once and the event transport is connected. A later pass that
+		// fails, or a mapping that cannot install, degrades the status without taking the process out of service.
+		boolean initialScanComplete = old.initialScanComplete() || report.complete();
+		boolean ready = CONTROL_ROUTE_STARTED.get() && control.ready() && initialScanComplete;
+		boolean degraded = !report.complete() || report.superseded() || transientFailure;
+		State state = !CONTROL_ROUTE_STARTED.get() ? State.STARTING : ready && !degraded ? State.READY : State.DEGRADED;
 		String category = !control.ready() ? control.category()
 				: firstCategory(report.categories(), report.complete() ? "" : "repository-scan-incomplete");
-		if (old.state() == state && old.ready() == ready && old.initialScanComplete() == report.complete()
+		if (old.state() == state && old.ready() == ready && old.initialScanComplete() == initialScanComplete
 				&& old.installedMappings() == installed && old.blockedMappings() == blocked && old.staleMappings() == stale
 				&& old.failedMappings() == failed && old.category().equals(category)) return;
-		CURRENT.compareAndSet(old, new Snapshot(state, ready, report.complete(), installed, blocked, stale, failed,
+		CURRENT.compareAndSet(old, new Snapshot(state, ready, initialScanComplete, installed, blocked, stale, failed,
 				category, Instant.now().toString()));
 	}
 
 	public static void stopping() { updateState(State.STOPPING, false, "shutdown"); }
-	public static void stopped() { SERVICE.set(null); COMPONENT.set(null); updateState(State.STOPPED, false, ""); }
+	public static void stopped() { SERVICE.set(null); COMPONENT.set(null); INFLUX.set(null); updateState(State.STOPPED, false, ""); }
 	public static void failed(String category) { updateState(State.FAILED, false, sanitize(category)); }
 	/** Returns to the pre-start state; used between runtime instances, e.g. in tests. */
 	public static void reset() {
 		SERVICE.set(null);
 		COMPONENT.set(null);
+		INFLUX.set(null);
 		CONTROL_ROUTE_STARTED.set(false);
 		CONTROL_READINESS.set(null);
 		LAST_REPORT.set(null);
@@ -136,6 +147,8 @@ public final class ManagedRuntimeStatus {
 						"generation", entry.getKey().generation(), "active", entry.getKey().active(), "resources", entry.getValue()))
 				.sorted(java.util.Comparator.comparing(owner -> (String) owner.get("bundleToken"))).toList());
 		result.put("process", component == null ? Map.of() : component.processMetrics());
+		var influx = INFLUX.get();
+		result.put("influxAsynchronousWrites", influx == null ? Map.of() : influx.asynchronousWrites());
 		var report = LAST_REPORT.get();
 		result.put("converged", value.ready() && !pending && value.blockedMappings() == 0 && value.staleMappings() == 0
 				&& value.failedMappings() == 0 && report != null && report.categories().isEmpty());

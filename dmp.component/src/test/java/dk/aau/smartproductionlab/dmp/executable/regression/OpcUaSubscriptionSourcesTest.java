@@ -12,12 +12,19 @@ import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Base64;
 import java.util.List;
-import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.TimeUnit;
+import java.util.function.UnaryOperator;
 
-import dk.aau.smartproductionlab.dmp.core.configuration.route.core.RoutesConfiguration;
+import dk.aau.smartproductionlab.dmp.core.plan.BundleResources;
+import dk.aau.smartproductionlab.dmp.core.plan.MappingRoute;
+import dk.aau.smartproductionlab.dmp.core.plan.RoutePlan;
+import dk.aau.smartproductionlab.dmp.core.plan.Sink;
+import dk.aau.smartproductionlab.dmp.core.plan.Source;
+import dk.aau.smartproductionlab.dmp.core.routebuilder.ManagedRouteResource;
+import dk.aau.smartproductionlab.dmp.core.security.Credentials;
+import dk.aau.smartproductionlab.dmp.opcua.configuration.OpcUaEndpoint;
 import dk.aau.smartproductionlab.dmp.core.component.DmpComponent;
 import dk.aau.smartproductionlab.dmp.management.compiler.ConnectorConfigurationFactory;
 import dk.aau.smartproductionlab.dmp.management.compiler.MappingPlanCompiler;
@@ -79,14 +86,29 @@ class OpcUaSubscriptionSourcesTest {
 	private HttpServer aas;
 	private final List<String> writes = new CopyOnWriteArrayList<>();
 	private int devicePort;
+	private static final String USER = "dmp";
+	/** URI delimiters that broke the user info form (SPEC §11). */
+	private static final String PASSWORD = "p@ss&w#rd:1";
+	private final List<String> authenticated = new CopyOnWriteArrayList<>();
 
 	@BeforeEach
 	void start() throws Exception {
 		devicePort = freePort();
 		var endpoint = EndpointConfig.newBuilder().setBindAddress("127.0.0.1").setBindPort(devicePort)
 				.setHostname("127.0.0.1").setPath("").setSecurityPolicy(SecurityPolicy.None)
-				.setSecurityMode(MessageSecurityMode.None).addTokenPolicy(OpcUaServerConfig.USER_TOKEN_POLICY_ANONYMOUS).build();
+				.setSecurityMode(MessageSecurityMode.None).addTokenPolicy(OpcUaServerConfig.USER_TOKEN_POLICY_ANONYMOUS)
+				// A plain-text password policy: the test server has no certificate to encrypt one with.
+				.addTokenPolicy(new org.eclipse.milo.opcua.stack.core.types.structured.UserTokenPolicy("username",
+						org.eclipse.milo.opcua.stack.core.types.enumerated.UserTokenType.UserName, null, null,
+						SecurityPolicy.None.getUri())).build();
+		var users = new org.eclipse.milo.opcua.sdk.server.identity.UsernameIdentityValidator(challenge -> {
+			boolean valid = USER.equals(challenge.getUsername()) && PASSWORD.equals(challenge.getPassword());
+			if (valid) authenticated.add(challenge.getUsername());
+			return valid;
+		});
 		server = new OpcUaServer(OpcUaServerConfig.builder().setEndpoints(Set.of(endpoint))
+				.setIdentityValidator(new org.eclipse.milo.opcua.sdk.server.identity.CompositeValidator(
+						org.eclipse.milo.opcua.sdk.server.identity.AnonymousIdentityValidator.INSTANCE, users))
 				.setApplicationName(LocalizedText.english("subscription device"))
 				.setApplicationUri("urn:dmp:subscription:server").setProductUri("urn:dmp:subscription")
 				.setCertificateManager(new DefaultCertificateManager(new MemoryCertificateQuarantine())).build(),
@@ -129,7 +151,7 @@ class OpcUaSubscriptionSourcesTest {
 
 	@Test
 	void mappingsObservingOneVariableEachGetEveryChange() throws Exception {
-		List<RoutesConfiguration> bundles = compile(false, "function aimc_main(sources) return { Out = sources.Pressure + 1000 } end",
+		List<RoutePlan> bundles = compile(false, "function aimc_main(sources) return { Out = sources.Pressure + 1000 } end",
 				"function aimc_main(sources) return { Out = sources.Pressure + 2000 } end");
 		assertEquals(2, bundles.size());
 		var first = runtime.installBundle("first", bundles.get(0));
@@ -163,10 +185,74 @@ class OpcUaSubscriptionSourcesTest {
 		assertTrue(writes.stream().noneMatch(body -> body.contains("not a program transition")), String.valueOf(writes));
 	}
 
-	/** One variable (Level) and the Server object's transition events. */
+	@Test
+	void aPolledVariableWrittenToAnotherVariableIsWrittenNotRead() throws Exception {
+		// The poll's Read leaves its node list on the source's message; the evaluation must not hand it to the
+		// sink, whose producer would then Read the polled node instead of writing (and report success).
+		runtime.installBundle("copy", compileWrite("function aimc_main(sources) return { Out = sources.Pressure + 1 } end"));
+		await().atMost(Duration.ofSeconds(8)).until(() -> Integer.valueOf(42).equals(device.setpoint()));
+		device.level(50);
+		await().atMost(Duration.ofSeconds(8)).until(() -> Integer.valueOf(51).equals(device.setpoint()));
+	}
+
+	@Test
+	void aSubscriptionThatCannotBeSetUpIsDeletedNotLeaked() throws Exception {
+		// The path names no node: each attempt creates a subscription, then fails resolving the node.
+		RoutePlan bundle = withOpcUaEndpoints(compile(false, "function aimc_main(sources) return { Out = sources.Pressure } end"),
+				true, false, opcua -> new OpcUaEndpoint(opcua.host(), opcua.port(), opcua.servicePath(),
+						"/Root/Objects/1:Missing(1)", opcua.credentials(), opcua.options()));
+		runtime.installBundle("missing", bundle);
+		Thread.sleep(3_000);
+		assertTrue(server.getSubscriptions().size() <= 1, "subscriptions left on the server: " + server.getSubscriptions().size());
+	}
+
+	/**
+	 * The connector's user path, which opcua_authentication_sc (UserName) will feed from the DMP's credentials
+	 * (PLAN H4): the user is bound, not written into the URI, and reaches the server with its password intact.
+	 */
+	@Test
+	void aSessionAuthenticatesAsTheBoundUserWithItsPasswordIntact() throws Exception {
+		UnaryOperator<OpcUaEndpoint> asUser = opcua -> new OpcUaEndpoint(opcua.host(), opcua.port(), opcua.servicePath(),
+				opcua.node(), new Credentials(USER, PASSWORD), opcua.options());
+		RoutePlan bundle = withOpcUaEndpoints(compileWrite("function aimc_main(sources) return { Out = sources.Pressure + 1 } end"),
+				true, true, asUser);
+		for (var source : ((MappingRoute) bundle).sources())
+			if (source.endpoint() instanceof OpcUaEndpoint opcua) {
+				String uri = opcua.uri(RESOURCES);
+				assertTrue(!uri.contains("p@ss"), uri);
+			}
+		runtime.installBundle("user", bundle);
+		await().atMost(Duration.ofSeconds(8)).until(() -> Integer.valueOf(42).equals(device.setpoint()));
+		assertTrue(authenticated.contains(USER), "the session is the user's, not anonymous: " + authenticated);
+	}
+
+	/** Resources that are only named, never bound: the URI is all the test reads of them. */
+	private static final BundleResources RESOURCES = new BundleResources() {
+		@Override public <T extends ManagedRouteResource> T own(T resource) { return resource; }
+	};
+
+	/** {@code mapping} with its OPC UA source (and sink) endpoints replaced by {@code change} of them. */
+	private static RoutePlan withOpcUaEndpoints(RoutePlan mapping, boolean sources, boolean sinks,
+			UnaryOperator<OpcUaEndpoint> change) {
+		MappingRoute route = (MappingRoute) mapping;
+		return new MappingRoute(route.routeId(),
+				route.sources().stream().map(source -> sources && source.endpoint() instanceof OpcUaEndpoint opcua
+						? new Source(source.id(), source.sourceId(), change.apply(opcua), source.delivery(),
+								source.pollingIntervalMs(), source.evaluation(), source.valuePath(), source.schema())
+						: source).toList(),
+				route.transformation(),
+				route.sinks().stream().map(sink -> sinks && sink.endpoint() instanceof OpcUaEndpoint opcua
+						? new Sink(sink.id(), sink.sinkId(), change.apply(opcua), sink.valuePath(), sink.schema(),
+								sink.payloadSchema(), sink.payloadGroup())
+						: sink).toList(),
+				route.response());
+	}
+
+	/** One variable (Level), a writable one (Setpoint) and the Server object's transition events. */
 	private static final class Device extends ManagedAddressSpaceFragmentWithLifecycle {
 		private final OpcUaServer server;
 		private final UaVariableNode level;
+		private final UaVariableNode setpoint;
 		private final SubscriptionModel subscriptions;
 
 		Device(OpcUaServer server) {
@@ -180,6 +266,15 @@ class OpcUaSubscriptionSourcesTest {
 					.setDataType(NodeIds.Int32).setTypeDefinition(NodeIds.BaseDataVariableType)
 					.setAccessLevel(AccessLevel.CurrentRead).setUserAccessLevel(AccessLevel.CurrentRead).buildAndAdd();
 			level(41);
+			setpoint = UaVariableNode.builder(getNodeContext()).setNodeId(new NodeId(1, "Setpoint"))
+					.setBrowseName(new QualifiedName(1, "Setpoint")).setDisplayName(LocalizedText.english("Setpoint"))
+					.setDataType(NodeIds.Int32).setTypeDefinition(NodeIds.BaseDataVariableType)
+					.setAccessLevel(AccessLevel.READ_WRITE).setUserAccessLevel(AccessLevel.READ_WRITE).buildAndAdd();
+			setpoint.setValue(new DataValue(new Variant(0), StatusCode.GOOD, DateTime.now()));
+		}
+
+		Object setpoint() {
+			return setpoint.getValue().getValue().getValue();
 		}
 
 		void level(int value) {
@@ -220,12 +315,39 @@ class OpcUaSubscriptionSourcesTest {
 
 	// ---- models: the opcua-read fixture with Pressure observed, or replaced by an event affordance ----
 
-	private RoutesConfiguration compile(boolean events, String lua) throws Exception {
+	/** The opcua-read fixture with Pressure read every 50 ms (not observed) and written to the Setpoint variable. */
+	private RoutePlan compileWrite(String lua) throws Exception {
+		JsonObject aid = json(resource("opcua-read/aid.json")).getAsJsonObject();
+		JsonObject opcua = child(aid, "interface_opcua");
+		child(child(opcua, "EndpointMetadata"), "base").addProperty("value", "opc.tcp://127.0.0.1:" + devicePort);
+		JsonObject properties = child(child(opcua, "InteractionMetadata"), "properties");
+		JsonObject pressure = child(properties, "Pressure");
+		child(child(pressure, "forms"), "href").addProperty("value", "/?id=ns=1;s=Level");
+		JsonObject setpoint = pressure.deepCopy();
+		setpoint.addProperty("idShort", "Setpoint");
+		child(setpoint, "title").addProperty("value", "Setpoint");
+		child(child(setpoint, "forms"), "href").addProperty("value", "/?id=ns=1;s=Setpoint");
+		properties.getAsJsonArray("value").add(setpoint);
+		JsonObject aimc = json(resource("opcua-read/aimc.json")).getAsJsonObject();
+		JsonObject mapping = child(aimc, "MappingConfigurations").getAsJsonArray("value").get(0).getAsJsonObject();
+		JsonObject source = child(mapping, "Sources").getAsJsonArray("value").get(0).getAsJsonObject();
+		source.getAsJsonArray("value").add(json("{\"modelType\":\"Property\",\"idShort\":\"PollingInterval\","
+				+ "\"valueType\":\"xs:double\",\"value\":\"0.05\"}"));
+		JsonArray sinkKeys = child(source, "Source").getAsJsonObject("value").getAsJsonArray("keys").deepCopy();
+		sinkKeys.get(4).getAsJsonObject().addProperty("value", "Setpoint");
+		JsonObject sink = child(mapping, "Sinks").getAsJsonArray("value").get(0).getAsJsonObject();
+		child(sink, "Sink").getAsJsonObject("value").add("keys", sinkKeys);
+		child(mapping, "Transformation").addProperty("value",
+				Base64.getEncoder().encodeToString(lua.getBytes(StandardCharsets.UTF_8)));
+		return bundles(aid, aimc).get(0);
+	}
+
+	private RoutePlan compile(boolean events, String lua) throws Exception {
 		return compile(events, new String[] { lua }).get(0);
 	}
 
 	/** One AIMC with a mapping per Lua script, all on the same source; one bundle each. */
-	private List<RoutesConfiguration> compile(boolean events, String... luas) throws Exception {
+	private List<RoutePlan> compile(boolean events, String... luas) throws Exception {
 		JsonObject aid = json(resource("opcua-read/aid.json")).getAsJsonObject();
 		JsonObject opcua = child(aid, "interface_opcua");
 		child(child(opcua, "EndpointMetadata"), "base").addProperty("value", "opc.tcp://127.0.0.1:" + devicePort);
@@ -259,7 +381,11 @@ class OpcUaSubscriptionSourcesTest {
 					Base64.getEncoder().encodeToString(lua.getBytes(StandardCharsets.UTF_8)));
 			mappings.add(copy);
 		}
+		return bundles(aid, aimc);
+	}
 
+	/** Publishes the models to a fake repository and compiles the AIMC's bundles. */
+	private List<RoutePlan> bundles(JsonObject aid, JsonObject aimc) throws Exception {
 		if (repository != null) repository.close();
 		repository = new FakeAasRepository();
 		String publishedAimc = PublishedModels.publish(aimc.toString(), "contractAAS", "contract");
@@ -273,7 +399,7 @@ class OpcUaSubscriptionSourcesTest {
 		var compiled = new ConnectorConfigurationFactory().createBundles(plan.value(),
 				new ConnectorConfigurationFactory.RuntimeSettings(URI.create("http://127.0.0.1:" + aas.getAddress().getPort())));
 		assertTrue(compiled.issues().isEmpty(), String.valueOf(compiled.issues()));
-		return compiled.bundles().stream().map(bundle -> bundle.configuration()).toList();
+		return compiled.bundles().stream().map(bundle -> bundle.route()).toList();
 	}
 
 	/**

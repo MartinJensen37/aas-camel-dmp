@@ -1,7 +1,7 @@
 # AAS-Camel-DMP
 
 A data-mapping processor (DMP) for Asset Administration Shells, built on
-[Apache Camel](https://camel.apache.org/) 4 and Java 21. It is a fork of the
+[Apache Camel](https://camel.apache.org/) 4 and Java 25. It is a fork of the
 [Eclipse BaSyx DataBridge](https://github.com/eclipse-basyx/basyx-databridge).
 
 The DMP runs as **one Java process**. It has no configuration files: every
@@ -39,29 +39,38 @@ submodel events.
    submodel and recompiles only the AIMCs that depend on it; a new submodel is
    read once to see whether it is an AIMC. Unchanged mappings (same
    fingerprint) keep their routes. There is no periodic repair; a pass that
-   fails transiently is retried with backoff.
+   fails transiently is retried with backoff. A repository whose events the DMP
+   does not read (BaSyx Go) is rescanned at an interval instead
+   (`DMP_MANAGED_EVENT_TRANSPORT=poll`), and its AAS element sources are polled.
 
 ### What a mapping can do
 
 - **Property and event routing.** Read or observe a source (MQTT, OPC UA,
   HTTP polling and observation, Modbus via PLC4X, SNMP, AAS elements,
   TimeSeries segments), transform it with Lua,
-  and write to sinks (AAS elements, MQTT, OPC UA, HTTP, PLC4X). An AAS Property
-  source without a `PollingInterval` follows the repository's change events
-  instead of being polled: each event carries the new value. These values come
+  and write to sinks (AAS elements, MQTT, OPC UA, HTTP, PLC4X). An AAS Property,
+  collection or list source without a `PollingInterval` follows the repository's
+  change events instead of being polled: an event carries the new value, and a
+  change of a collection's or list's member has the element read again. These values come
   from a separate value feed, not the configuration consumer: it reads only
   new events (Kafka: own consumer group at the latest offset, nothing
   committed; MQTT: clean session), so values published while the DMP was down
   are never replayed to devices. It runs only while such sources exist.
 - **Synchronous actions.** BaSyx delegates an AAS Operation to the URL in its
-  `invocationDelegation` qualifier; the DMP serves `POST` on that URL's path
-  (by convention `/operations/{aasIdShort}/{skill}`). It invokes the device
+  `invocationDelegation` qualifier; the DMP serves `POST` on that URL's path,
+  the Operation's AAS API invoke path
+  (`/submodels/{base64url(submodel id)}/submodel-elements/{idShortPath}/invoke`),
+  with BaSyx's `OperationVariable[]` body. It waits for the device up to the
+  mapping's `InvocationTimeout` (default `PT30S`, at most `PT15M`) and answers a
+  failure with an HTTP status and the AAS API's `Result`. It invokes the device
   action over HTTP, an OPC UA Method, or MQTT 5 request/reply (or a one-way
   MQTT publish for an action without output), and returns the typed result:
   the outputs the authored response mapping makes of the device's reply,
   never fields matched by name. Operation input, output and InOut variables may be Properties,
   SubmodelElementCollections (objects) or SubmodelElementLists (arrays),
-  nested freely; Lua sees them as typed Lua values.
+  nested freely; Lua sees them as typed Lua values. Further sources give the
+  request Lua more values: AAS elements read at the call (`ReadAtEvaluation`;
+  any other Evaluation blocks the mapping).
 
 ### Lua
 
@@ -99,7 +108,9 @@ The container listens on port 8080 for operation calls, `/health` and
 | --- | --- |
 | `DMP_MANAGED_AAS_REPOSITORY_URI` | **Required.** Credential-free HTTP(S) repository root |
 | `DMP_MANAGED_AAS_AUTHORIZATION` | Optional `Authorization` header for repository reads (secret) |
-| `DMP_MANAGED_EVENT_TRANSPORT` | `kafka` (default) or `mqtt`: where repository events come from |
+| `DMP_CREDENTIALS_FILE` | Optional JSON file (a mounted secret) with the credentials the AIDs' security schemes need, by endpoint or scheme reference (SPEC §5.2); without it only `nosec` interfaces compile |
+| `DMP_MANAGED_EVENT_TRANSPORT` | `kafka` (default) or `mqtt`: where BaSyx Java's repository events come from; `poll`: no events (BaSyx Go), a full rescan every `DMP_MANAGED_RESCAN_INTERVAL` and every AAS source polled at its authored interval |
+| `DMP_MANAGED_RESCAN_INTERVAL` | With `poll`: the rescan interval (ISO-8601, 1 s to 1 day, default `PT30S`) |
 | `DMP_MANAGED_KAFKA_BROKERS` | **Required for Kafka.** Kafka bootstrap servers for control events |
 | `DMP_MANAGED_CONTROL_TOPIC` | **Required for Kafka.** 1–8 comma-separated literal topic names, e.g. `submodel-events` |
 | `DMP_MANAGED_CONTROL_GROUP_ID` | **Required for Kafka.** Consumer group of the control listener |
@@ -122,6 +133,7 @@ The container listens on port 8080 for operation calls, `/health` and
 | `DMP_INFLUX_URL` | Optional InfluxDB 2 base URL for TimeSeries segments (SPEC §5.5); without it, segment mappings are blocked |
 | `DMP_INFLUX_ORG`, `DMP_INFLUX_TOKEN` | Required with `DMP_INFLUX_URL`; the token is never logged or exposed |
 | `DMP_INFLUX_LOOKBACK` | How far back a segment Source looks for the latest row (ISO-8601, default `P30D`) |
+| `DMP_INFLUX_FLUSH_INTERVAL`, `DMP_INFLUX_BUFFER_LIMIT` | Batching of segments whose `WriteMode` is `Asynchronous`: a batch leaves at the latest after the interval (ISO-8601, default `PT1S`); beyond the limit (points, default 10000) the oldest are dropped |
 
 ### Health and status
 
@@ -153,19 +165,20 @@ as a `Log` TimeSeries written by the mappings themselves (SPEC §5.5, §10).
   event and converges.
 - Kafka resumes from committed offsets. The DMP uses Kafka 4.3 clients, which
   work with brokers from Kafka 2.1 on (the compose stack runs cp-kafka 7.9 =
-  Kafka 3.9). MQTT uses Camel's `paho-mqtt5` with two
+  Kafka 3.9). MQTT uses the DMP's MQTT component (on the HiveMQ client) with two
   fixed QoS 1 subscriptions on persistent sessions
   (`sm-repository/<repo>/submodels/+` and `…/submodels/+/submodelElements/#`,
   clients `<clientId>-submodels` and `<clientId>-elements`), so events published
   while the DMP was disconnected arrive on reconnect. If the broker drops the
   session (expiry, broker reset), events from that gap are lost until the next
   restart.
-- The event transport is only the repository's channel. MQTT sources and sinks
-  from AID forms use their own MQTT 5 clients (`paho-mqtt5`), one per endpoint,
-  also when Kafka carries the events. Their credentials are bound in the Camel
+- The event transport is only the repository's channel. MQTT sources, sinks and
+  actions from AID forms share one MQTT 5 connection per broker and credentials
+  (`dmp-paho-mqtt5:`, on the HiveMQ client), also when Kafka carries the events. Their credentials are bound in the Camel
   registry per bundle; endpoint URIs only reference them by name.
-- An AAS Property source that follows events has no value until its first
-  change event; startup does not replay current values.
+- An AAS element source that follows events has no value until its first
+  change event; startup does not replay current values. A `Cached` source is
+  the exception: it is read once when its mapping is installed.
 
 ## Modules
 
