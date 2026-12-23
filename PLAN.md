@@ -60,7 +60,7 @@ Do not run Maven while the IDE re-imports POMs: the IDE can rewrite
 ## Review fixes before the evaluation (2026-10-23)
 
 A review of all modules (2026-10-23) found bugs the tests miss, hot-path
-costs that would distort E2–E5 ([EVALUATION.md](EVALUATION.md)), and DataBridge
+costs that would distort E2–E5 (EVALUATION.md, not in git), and DataBridge
 leftovers. The work is grouped by cause, so that one change settles several
 findings. Every step lands with a regression test that fails before it.
 
